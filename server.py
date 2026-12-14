@@ -1,0 +1,865 @@
+import os
+import re
+import json
+import asyncio
+import random
+import logging
+import base64
+import binascii
+import tempfile
+import threading
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# OpenRouter fallback provider (OpenAI-compatible API)
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+OPENROUTER_VISION_MODEL = os.getenv(
+    "OPENROUTER_VISION_MODEL",
+    OPENROUTER_MODEL
+)
+OPENROUTER_SITE_URL = os.getenv("OPENROUTER_SITE_URL", "")
+OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Galaxy Nova AI")
+DATABASE_FILE = BASE_DIR / "training_data.json"
+MAX_RETRIES_PER_KEY = 2
+REQUEST_TIMEOUT = 90
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 10 * 1024 * 1024
+MAX_PDF_PAGES = 30
+MAX_PDF_TEXT_CHARS = 80000
+MAX_AUDIO_BYTES = 20 * 1024 * 1024  # 20 MB, matching the frontend limit
+WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+_whisper_model = None
+_whisper_model_lock = threading.Lock()
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("GalaxyNovaAI")
+
+# ==================================================
+# 2. LOAD MULTIPLE GROQ API KEYS
+# ==================================================
+API_KEYS = []
+for number in range(1, 21):
+    key = os.getenv(f"GROQ_API_KEY_{number}")
+    if key and key.strip():
+        API_KEYS.append(key.strip())
+
+if not API_KEYS:
+    key = os.getenv("GROQ_API_KEY")
+    if key and key.strip():
+        API_KEYS.append(key.strip())
+
+logger.info("Galaxy Nova AI starting")
+logger.info("Groq API keys loaded: %s", len(API_KEYS))
+
+# Load up to 20 OpenRouter keys. These are used only if Groq is unavailable.
+OPENROUTER_API_KEYS = []
+for number in range(1, 21):
+    key = os.getenv(f"OPENROUTER_API_KEY_{number}")
+    if key and key.strip():
+        OPENROUTER_API_KEYS.append(key.strip())
+
+if not OPENROUTER_API_KEYS:
+    key = os.getenv("OPENROUTER_API_KEY")
+    if key and key.strip():
+        OPENROUTER_API_KEYS.append(key.strip())
+
+logger.info("OpenRouter fallback keys loaded: %s", len(OPENROUTER_API_KEYS))
+logger.info("Text model: %s | Vision model: %s", MODEL, VISION_MODEL)
+
+# ==================================================
+# 3. FASTAPI APPLICATION
+# ==================================================
+app = FastAPI(
+    title="Galaxy Nova AI",
+    description="Galaxy Nova AI Assistant with image understanding",
+    version="5.0"
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+# ==================================================
+# 4. GREETINGS
+# ==================================================
+GREETINGS = {
+    "hi": "Hello! 👋 Welcome to Galaxy Nova AI. How can I help you?",
+    "hello": "Hey there! 🚀 What would you like to know?",
+    "hey": "Hey! How can I assist you today?",
+    "hii": "Hii! 😊 Welcome to Galaxy Nova AI!",
+    "good morning": "Good morning! ☀️ Have a wonderful day!",
+    "good afternoon": "Good afternoon! How can I help you?",
+    "good evening": "Good evening! 🌙 What can I do for you?",
+    "good night": "Good night! Have a wonderful rest. 🌙",
+    "how are you": "I'm doing great! Ready to answer your questions.",
+    "who are you": "I'm Galaxy Nova AI, your intelligent AI assistant.",
+    "what is your name": "My name is Galaxy Nova AI! 🚀",
+    "thanks": "You're welcome! 😊",
+    "thank you": "Happy to help!",
+    "bye": "Goodbye! See you again on Galaxy Nova AI. 👋"
+}
+
+def greeting_reply(message: str):
+    cleaned = re.sub(r"[^a-zA-Z\s]", "", message.lower()).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return GREETINGS.get(cleaned)
+
+
+# ==================================================
+# 4B. REAL-TIME CLOCK AND TIME CALCULATOR
+# ==================================================
+# Set TIMEZONE in .env if you want a different default timezone.
+# India is the default, and works even when the hosting server runs on UTC.
+DEFAULT_TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
+
+TIMEZONE_ALIASES = {
+    "india": "Asia/Kolkata",
+    "indian": "Asia/Kolkata",
+    "mumbai": "Asia/Kolkata",
+    "delhi": "Asia/Kolkata",
+    "kolkata": "Asia/Kolkata",
+    "chennai": "Asia/Kolkata",
+    "bengaluru": "Asia/Kolkata",
+    "bangalore": "Asia/Kolkata",
+    "hyderabad": "Asia/Kolkata",
+    "bhopal": "Asia/Kolkata",
+    "new york": "America/New_York",
+    "los angeles": "America/Los_Angeles",
+    "san francisco": "America/Los_Angeles",
+    "chicago": "America/Chicago",
+    "london": "Europe/London",
+    "paris": "Europe/Paris",
+    "berlin": "Europe/Berlin",
+    "rome": "Europe/Rome",
+    "dubai": "Asia/Dubai",
+    "tokyo": "Asia/Tokyo",
+    "singapore": "Asia/Singapore",
+    "hong kong": "Asia/Hong_Kong",
+    "sydney": "Australia/Sydney",
+    "toronto": "America/Toronto",
+    "vancouver": "America/Vancouver",
+    "auckland": "Pacific/Auckland",
+    "utc": "UTC",
+    "gmt": "Etc/GMT",
+}
+
+
+def get_timezone(timezone_name):
+    """Return a valid timezone, or None if the requested zone is unknown."""
+    try:
+        return ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return None
+
+
+def time_reply(message: str):
+    """
+    Answer real-time clock questions from the server clock, not from the AI model.
+    Supports the configured local time and common city time zones.
+    Also calculates the time remaining until a stated clock time.
+    """
+    question = re.sub(r"\s+", " ", message.lower()).strip()
+    time_intent = re.search(
+        r"\b(time|clock|current time|date today|today's date|today date|what is the date|what day is it|"
+        r"how long|how much time|time left|time remaining|until|till)\b",
+        question
+    )
+    if not time_intent:
+        return None
+
+    # Find a requested city/country in the question.
+    requested_zone = None
+    requested_place = None
+    for place in sorted(TIMEZONE_ALIASES, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(place) + r"\b", question):
+            requested_zone = TIMEZONE_ALIASES[place]
+            requested_place = place.title()
+            break
+
+    # Also accept an IANA timezone written directly, e.g. Europe/London.
+    if requested_zone is None:
+        iana_match = re.search(
+            r"\b([A-Za-z_]+/[A-Za-z_]+(?:/[A-Za-z_]+)?)\b", message
+        )
+        if iana_match:
+            candidate = iana_match.group(1)
+            if get_timezone(candidate):
+                requested_zone = candidate
+                requested_place = candidate
+
+    timezone_name = requested_zone or DEFAULT_TIMEZONE
+    tz = get_timezone(timezone_name)
+    if tz is None:
+        logger.error("Invalid TIMEZONE setting: %s", timezone_name)
+        timezone_name = "Asia/Kolkata"
+        tz = ZoneInfo(timezone_name)
+
+    now = datetime.now(tz)
+    place_label = requested_place or timezone_name
+
+    # Calculate remaining time until a requested clock time, e.g.:
+    # "how much time until 6:30 pm?"
+    until_match = re.search(
+        r"\b(?:until|till|to)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b",
+        question
+    )
+    if until_match:
+        hour = int(until_match.group(1))
+        minute = int(until_match.group(2) or 0)
+        meridiem = until_match.group(3)
+        if 1 <= hour <= 12 and 0 <= minute <= 59:
+            hour = hour % 12 + (12 if meridiem == "pm" else 0)
+            target = now.replace(
+                hour=hour, minute=minute, second=0, microsecond=0
+            )
+            if target <= now:
+                target += timedelta(days=1)
+            remaining = target - now
+            total_seconds = int(remaining.total_seconds())
+            hours, remainder = divmod(total_seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            return (
+                f"Current time in {place_label}: "
+                f"{now.strftime('%I:%M:%S %p')} "
+                f"({now.strftime('%Y-%m-%d')}).\n"
+                f"Time remaining until {target.strftime('%I:%M %p')}: "
+                f"{hours} hours, {minutes} minutes and {seconds} seconds."
+            )
+
+    if re.search(r"\b(date today|today's date|what day is it)\b", question) and not re.search(r"\btime\b", question):
+        return (
+            f"Today in {place_label} is "
+            f"{now.strftime('%A, %d %B %Y')}."
+        )
+
+    return (
+        f"The exact current time in {place_label} is "
+        f"{now.strftime('%I:%M:%S %p')}.\n"
+        f"Date: {now.strftime('%A, %d %B %Y')}.\n"
+        f"Time zone: {timezone_name} (UTC{now.strftime('%z')})."
+    )
+
+
+# ==================================================
+# 5. LOAD LOCAL KNOWLEDGE DATABASE
+# ==================================================
+def load_database():
+    if not DATABASE_FILE.exists():
+        logger.warning("training_data.json not found")
+        return []
+    try:
+        with open(DATABASE_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("entries", "data", "knowledge", "topics"):
+                if isinstance(data.get(key), list):
+                    return data[key]
+        logger.warning("Unknown database structure")
+        return []
+    except Exception:
+        logger.exception("Database loading failed")
+        return []
+
+DATABASE = load_database()
+logger.info("Database entries loaded: %s", len(DATABASE))
+
+STOP_WORDS = {
+    "the", "is", "am", "are", "was", "were", "a", "an", "and", "or",
+    "but", "to", "of", "in", "on", "at", "for", "with", "what", "who",
+    "when", "where", "why", "how", "can", "could", "would", "should",
+    "do", "does", "did", "tell", "me", "about", "please", "explain",
+    "i", "you", "it", "this", "that", "my", "your"
+}
+
+def tokenize(text):
+    words = re.findall(r"[a-zA-Z0-9]+", str(text).lower())
+    return {word for word in words if len(word) > 1 and word not in STOP_WORDS}
+
+def search_database(question):
+    question_words = tokenize(question)
+    if not question_words:
+        return None
+    best_answer = None
+    best_score = 0
+    for entry in DATABASE:
+        if not isinstance(entry, dict):
+            continue
+        answer = entry.get("answer") or entry.get("response") or entry.get("text")
+        if not answer:
+            continue
+        searchable = " ".join(str(entry.get(k, "")) for k in
+                              ("question", "topic", "category", "keywords", "title"))
+        entry_words = tokenize(searchable)
+        if not entry_words:
+            continue
+        score = len(question_words.intersection(entry_words)) / max(len(question_words), 1)
+        saved_question = str(entry.get("question", "")).lower().strip()
+        if saved_question and saved_question == question.lower().strip():
+            score += 1
+        if score > best_score:
+            best_score, best_answer = score, str(answer)
+    if best_score >= 0.45:
+        logger.info("Answer found in local database")
+        return best_answer
+    return None
+
+# ==================================================
+# 6. REQUEST MODELS
+# ==================================================
+class ImageInput(BaseModel):
+    data_uri: str
+    mime_type: str = ""
+
+class PDFInput(BaseModel):
+    data_uri: str
+    name: str = "uploaded.pdf"
+
+class ChatRequest(BaseModel):
+    messages: list = Field(default_factory=list)
+    message: str = ""
+    image: ImageInput | None = None
+    pdf: PDFInput | None = None
+
+# ==================================================
+# 7. SYSTEM INSTRUCTION
+# ==================================================
+SYSTEM_INSTRUCTION = """
+You are Galaxy Nova AI, an intelligent and helpful AI assistant.
+Answer accurately and clearly. Be friendly and respectful. Explain difficult
+topics simply. Help with HTML, CSS, JavaScript, Python and other programming.
+When asked for code, provide complete working code and explain where files go.
+Use Markdown formatting when useful: headings, bold, lists, fenced code blocks,
+and valid Markdown tables. Do not wrap the entire answer in a code block.
+Admit uncertainty. Never invent facts or sources. Do not claim to browse unless
+browsing is actually available. When an image is attached, inspect it carefully and answer the user's question
+about what is visible. When PDF text is included in a user message, use that
+document as the source for questions, summaries and extraction. Clearly say if
+the requested information is not present in the document. Do not claim to identify
+a person in an image.
+You are Galaxy Nova AI.
+"""
+
+# ==================================================
+# 8. PREPARE CHAT HISTORY
+# ==================================================
+def prepare_contents(messages, fallback_message=""):
+    contents = []
+    if not messages and fallback_message:
+        messages = [{"role": "user", "content": fallback_message}]
+    for item in messages[-20:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role", "user")).lower()
+        if role in ("assistant", "model"):
+            groq_role = "assistant"
+        elif role == "user":
+            groq_role = "user"
+        else:
+            continue
+        content = item.get("content") or item.get("text") or item.get("parts") or ""
+        # Conversation history is text-only. The current image is added separately.
+        if isinstance(content, list):
+            text_parts = []
+            for part in content:
+                if isinstance(part, dict):
+                    text_parts.append(str(part.get("text", "")))
+                else:
+                    text_parts.append(str(part))
+            content = "\n".join(text_parts)
+        if not isinstance(content, str):
+            content = str(content)
+        content = content.strip()
+        if content:
+            contents.append({"role": groq_role, "content": content})
+    while contents and contents[0]["role"] != "user":
+        contents.pop(0)
+    return contents
+
+def validate_image(image: ImageInput):
+    mime = image.mime_type.lower().strip()
+    if mime not in ALLOWED_IMAGE_TYPES:
+        raise ValueError("Unsupported image type. Use PNG, JPG or WEBP.")
+    match = re.fullmatch(r"data:(image/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=\s]+)", image.data_uri)
+    if not match:
+        raise ValueError("The uploaded image data is invalid.")
+    if match.group(1) != mime:
+        raise ValueError("Image MIME type does not match its data.")
+    encoded = re.sub(r"\s+", "", match.group(2))
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("The uploaded image could not be decoded.")
+    if not raw:
+        raise ValueError("The uploaded image is empty.")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("Image is too large. Maximum upload size is 5 MB.")
+    return image.data_uri
+
+def extract_pdf_text(pdf: PDFInput):
+    """Validate an uploaded PDF and extract selectable text from it."""
+    match = re.fullmatch(r"data:application/pdf;base64,([A-Za-z0-9+/=\s]+)", pdf.data_uri)
+    if not match:
+        raise ValueError("The uploaded PDF data is invalid.")
+
+    encoded = re.sub(r"\s+", "", match.group(1))
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("The PDF could not be decoded.")
+
+    if not raw or not raw.startswith(b"%PDF-"):
+        raise ValueError("This file does not appear to be a valid PDF.")
+    if len(raw) > MAX_PDF_BYTES:
+        raise ValueError("PDF is too large. Maximum upload size is 10 MB.")
+
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise ValueError("PDF support needs the pypdf package. Add 'pypdf' to requirements.txt and redeploy.")
+
+    try:
+        import io
+        reader = PdfReader(io.BytesIO(raw), strict=False)
+        if reader.is_encrypted:
+            try:
+                decrypted = reader.decrypt("")
+            except Exception:
+                decrypted = 0
+            if not decrypted:
+                raise ValueError("This PDF is password-protected. Please upload an unlocked PDF.")
+
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise ValueError(f"This PDF has {len(reader.pages)} pages. The maximum supported is {MAX_PDF_PAGES} pages.")
+
+        extracted_pages = []
+        for page_number, page in enumerate(reader.pages, start=1):
+            page_text = (page.extract_text() or "").strip()
+            if page_text:
+                extracted_pages.append(f"--- Page {page_number} ---\n{page_text}")
+
+        document_text = "\n\n".join(extracted_pages).strip()
+        if not document_text:
+            raise ValueError("I couldn't find selectable text in this PDF. It may be scanned; OCR is not enabled yet.")
+
+        if len(document_text) > MAX_PDF_TEXT_CHARS:
+            document_text = document_text[:MAX_PDF_TEXT_CHARS] + "\n\n[Document text shortened because it exceeded the processing limit.]"
+
+        logger.info("PDF text extracted: %s pages, %s characters", len(reader.pages), len(document_text))
+        return document_text, len(reader.pages)
+    except ValueError:
+        raise
+    except Exception:
+        logger.exception("PDF extraction failed")
+        raise ValueError("Could not read this PDF. Try exporting it again or uploading another PDF.")
+
+
+# ==================================================
+# 9. GROQ API WITH KEY ROTATION AND RETRIES
+# ==================================================
+async def ask_groq(messages, image_data_uri=None):
+    if not API_KEYS:
+        logger.warning("No Groq keys configured; trying OpenRouter fallback")
+        return await ask_openrouter(messages, image_data_uri)
+
+    model = VISION_MODEL if image_data_uri else MODEL
+    outgoing = [dict(item) for item in messages]
+    if image_data_uri:
+        # Attach the image to the latest user message using Groq's OpenAI-compatible format.
+        for item in reversed(outgoing):
+            if item["role"] == "user":
+                item["content"] = [
+                    {"type": "text", "text": item["content"]},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}}
+                ]
+                break
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM_INSTRUCTION}] + outgoing,
+        "temperature": 0.7,
+        "max_completion_tokens": 4096,
+        "stream": False
+    }
+    errors = []
+    retryable_statuses = {408, 409, 429, 500, 502, 503, 504}
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        for index, api_key in enumerate(API_KEYS, start=1):
+            for attempt in range(MAX_RETRIES_PER_KEY):
+                try:
+                    logger.info("Trying Groq key %s, attempt %s, model %s",
+                                index, attempt + 1, model)
+                    response = await client.post(
+                        GROQ_URL,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {api_key}"
+                        },
+                        json=payload
+                    )
+                    if response.status_code == 200:
+                        data = response.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            reply = choices[0].get("message", {}).get("content", "")
+                            if isinstance(reply, str) and reply.strip():
+                                logger.info("Groq succeeded using key %s", index)
+                                return reply.strip()
+                        errors.append(f"Key {index}: Empty response")
+                        break
+
+                    status = response.status_code
+                    error_text = response.text[:500]
+                    errors.append(f"Key {index}: HTTP {status}: {error_text}")
+                    logger.warning("Groq key %s returned HTTP %s", index, status)
+                    if status not in retryable_statuses:
+                        break
+                    retry_after = response.headers.get("retry-after")
+                    try:
+                        delay = min(max(float(retry_after), 1), 30) if retry_after else 2 ** (attempt + 1)
+                    except ValueError:
+                        delay = 2 ** (attempt + 1)
+                except httpx.TimeoutException:
+                    errors.append(f"Key {index}: Request timed out")
+                    delay = 2 ** (attempt + 1)
+                except httpx.TransportError:
+                    errors.append(f"Key {index}: Network error")
+                    delay = 2 ** (attempt + 1)
+                except Exception as error:
+                    logger.exception("Unexpected Groq error")
+                    errors.append(f"Key {index}: {str(error)}")
+                    break
+
+                if attempt < MAX_RETRIES_PER_KEY - 1:
+                    await asyncio.sleep(delay + random.uniform(0, 1))
+            logger.info("Moving to next Groq API key")
+
+    logger.error("All Groq keys failed: %s", errors)
+    logger.warning("Groq failed; trying OpenRouter fallback")
+    return await ask_openrouter(messages, image_data_uri)
+
+
+# ==================================================
+# 9B. OPENROUTER FALLBACK API WITH KEY ROTATION
+# ==================================================
+async def ask_openrouter(messages, image_data_uri=None):
+    if not OPENROUTER_API_KEYS:
+        return (
+            "Groq and OpenRouter are unavailable. Configure GROQ_API_KEY_1 "
+            "or OPENROUTER_API_KEY_1 in your server environment."
+        )
+
+    model = OPENROUTER_VISION_MODEL if image_data_uri else OPENROUTER_MODEL
+    outgoing = [dict(item) for item in messages]
+
+    if image_data_uri:
+        for item in reversed(outgoing):
+            if item["role"] == "user":
+                item["content"] = [
+                    {"type": "text", "text": item["content"]},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}}
+                ]
+                break
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "system", "content": SYSTEM_INSTRUCTION}] + outgoing,
+        "temperature": 0.7,
+        "max_tokens": 4096,
+        "stream": False
+    }
+
+    errors = []
+    retryable_statuses = {408, 409, 429, 500, 502, 503, 504}
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        for index, api_key in enumerate(OPENROUTER_API_KEYS, start=1):
+            for attempt in range(MAX_RETRIES_PER_KEY):
+                try:
+                    logger.info(
+                        "Trying OpenRouter key %s, attempt %s, model %s",
+                        index, attempt + 1, model
+                    )
+                    headers = {
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                        "X-Title": OPENROUTER_APP_NAME
+                    }
+                    if OPENROUTER_SITE_URL:
+                        headers["HTTP-Referer"] = OPENROUTER_SITE_URL
+
+                    response = await client.post(
+                        OPENROUTER_URL,
+                        headers=headers,
+                        json=payload
+                    )
+
+                    if response.status_code == 200:
+                        data = response.json()
+                        choices = data.get("choices", [])
+                        if choices:
+                            reply = choices[0].get("message", {}).get("content", "")
+                            if isinstance(reply, str) and reply.strip():
+                                logger.info("OpenRouter succeeded using key %s", index)
+                                return reply.strip()
+                        errors.append(f"OpenRouter key {index}: Empty response")
+                        break
+
+                    status = response.status_code
+                    errors.append(
+                        f"OpenRouter key {index}: HTTP {status}: {response.text[:500]}"
+                    )
+                    logger.warning("OpenRouter key %s returned HTTP %s", index, status)
+                    if status not in retryable_statuses:
+                        break
+
+                    retry_after = response.headers.get("retry-after")
+                    try:
+                        delay = (
+                            min(max(float(retry_after), 1), 30)
+                            if retry_after else 2 ** (attempt + 1)
+                        )
+                    except ValueError:
+                        delay = 2 ** (attempt + 1)
+
+                except httpx.TimeoutException:
+                    errors.append(f"OpenRouter key {index}: Request timed out")
+                    delay = 2 ** (attempt + 1)
+                except httpx.TransportError:
+                    errors.append(f"OpenRouter key {index}: Network error")
+                    delay = 2 ** (attempt + 1)
+                except Exception as error:
+                    logger.exception("Unexpected OpenRouter error")
+                    errors.append(f"OpenRouter key {index}: {str(error)}")
+                    break
+
+                if attempt < MAX_RETRIES_PER_KEY - 1:
+                    await asyncio.sleep(delay + random.uniform(0, 1))
+
+    logger.error("All OpenRouter keys failed: %s", errors)
+    if any("401" in error for error in errors):
+        return "An OpenRouter API key was rejected. Check your OpenRouter API keys."
+    if any("402" in error for error in errors):
+        return "OpenRouter credits or account balance may be insufficient."
+    if any("403" in error for error in errors):
+        return "OpenRouter denied access. Check model access and account permissions."
+    if any("404" in error for error in errors):
+        return f"OpenRouter model '{model}' was not found or is unavailable. Check your .env setting."
+    if any("429" in error for error in errors):
+        return "OpenRouter rate limit or usage quota reached. Please try again later."
+    return "OpenRouter AI is temporarily unavailable. Check your API keys and server logs."
+
+# ==================================================
+# 9B. LOCAL SPEECH-TO-TEXT (FASTER-WHISPER)
+# ==================================================
+def _get_whisper_model():
+    """Load the local Whisper model once, on first transcription request."""
+    global _whisper_model
+    if _whisper_model is None:
+        with _whisper_model_lock:
+            if _whisper_model is None:
+                from faster_whisper import WhisperModel
+                logger.info(
+                    "Loading Faster-Whisper model '%s' (%s / %s)",
+                    WHISPER_MODEL_NAME, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE
+                )
+                _whisper_model = WhisperModel(
+                    WHISPER_MODEL_NAME,
+                    device=WHISPER_DEVICE,
+                    compute_type=WHISPER_COMPUTE_TYPE
+                )
+                logger.info("Faster-Whisper model loaded")
+    return _whisper_model
+
+def _transcribe_audio_file(file_path: str):
+    """Run CPU/GPU transcription outside FastAPI's event loop."""
+    model = _get_whisper_model()
+    segments, info = model.transcribe(
+        file_path,
+        beam_size=5,
+        vad_filter=True
+    )
+    text = " ".join(segment.text.strip() for segment in segments).strip()
+    return text, info.language
+
+@app.post("/api/transcribe")
+async def transcribe_audio(audio: UploadFile = File(...)):
+    """Accept browser-recorded audio and return recognized text."""
+    allowed_extensions = {".webm", ".wav", ".mp3", ".m4a", ".mp4", ".ogg", ".oga", ".mpeg", ".mpga", ".flac"}
+    suffix = Path(audio.filename or "recording.webm").suffix.lower()
+    if suffix not in allowed_extensions:
+        suffix = ".webm"
+
+    temp_path = None
+    try:
+        audio_bytes = await audio.read(MAX_AUDIO_BYTES + 1)
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="The audio recording is empty.")
+        if len(audio_bytes) > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="Audio is too large. Maximum size is 20 MB.")
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_audio:
+            temp_audio.write(audio_bytes)
+            temp_path = temp_audio.name
+
+        recognized_text, language = await asyncio.to_thread(
+            _transcribe_audio_file, temp_path
+        )
+        if not recognized_text:
+            return {"text": "", "language": language, "message": "No speech was detected. Please try again."}
+        return {"text": recognized_text, "language": language}
+
+    except HTTPException:
+        raise
+    except ImportError:
+        logger.exception("Faster-Whisper is not installed")
+        raise HTTPException(
+            status_code=503,
+            detail="Speech recognition is not installed. Run: pip install faster-whisper python-multipart"
+        )
+    except Exception:
+        logger.exception("Audio transcription failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not transcribe audio. Check that FFmpeg is installed and try again."
+        )
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                logger.warning("Could not remove temporary audio file: %s", temp_path)
+        await audio.close()
+
+# ==================================================
+# 10. MAIN CHAT ENDPOINT
+# ==================================================
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    try:
+        messages = prepare_contents(request.messages, request.message)
+        if not messages:
+            return JSONResponse(status_code=400, content={"reply": "Please enter a message first."})
+
+        latest_question = next(
+            (item["content"] for item in reversed(messages) if item["role"] == "user"), ""
+        )
+        if not latest_question:
+            return JSONResponse(status_code=400, content={"reply": "Please send a valid message."})
+
+        image_data_uri = None
+        pdf_attached = False
+        if request.image and request.pdf:
+            message = "Please attach only one image or PDF at a time."
+            return JSONResponse(status_code=400, content={"reply": message, "detail": message})
+
+        if request.image:
+            try:
+                image_data_uri = validate_image(request.image)
+            except ValueError as error:
+                return JSONResponse(status_code=400, content={"reply": str(error), "detail": str(error)})
+
+        if request.pdf:
+            try:
+                pdf_text, page_count = extract_pdf_text(request.pdf)
+                pdf_attached = True
+                latest_user = next((item for item in reversed(messages) if item["role"] == "user"), None)
+                if latest_user is None:
+                    raise ValueError("Please send a question with your PDF.")
+                latest_user["content"] += (
+                    "\n\n[PDF DOCUMENT: " + request.pdf.name[:180] +
+                    f" | {page_count} pages]\n" + pdf_text +
+                    "\n[END OF PDF DOCUMENT]"
+                )
+                latest_question = latest_user["content"]
+            except ValueError as error:
+                return JSONResponse(status_code=400, content={"reply": str(error), "detail": str(error)})
+
+        # Greetings and local database are used only for text-only messages.
+        if not image_data_uri and not pdf_attached:
+            # Real-time clock requests are handled before the database and AI APIs.
+            clock_answer = time_reply(latest_question)
+            if clock_answer:
+                return {"reply": clock_answer, "source": "real_time_clock"}
+            greeting = greeting_reply(latest_question)
+            if greeting:
+                return {"reply": greeting, "source": "greeting"}
+            database_answer = search_database(latest_question)
+            if database_answer:
+                return {"reply": database_answer, "source": "database"}
+
+        reply = await ask_groq(messages, image_data_uri)
+        return {"reply": reply, "source": "groq_vision" if image_data_uri else ("groq_pdf" if pdf_attached else "groq")}
+    except Exception:
+        logger.exception("Chat endpoint error")
+        return JSONResponse(status_code=500, content={"reply": "An unexpected server error occurred."})
+
+# ==================================================
+# 11. HEALTH CHECK
+# ==================================================
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "online",
+        "app": "Galaxy Nova AI",
+        "provider": "Groq with OpenRouter fallback",
+        "model": MODEL,
+        "vision_model": VISION_MODEL,
+        "api_keys_loaded": len(API_KEYS),
+        "openrouter_model": OPENROUTER_MODEL,
+        "openrouter_vision_model": OPENROUTER_VISION_MODEL,
+        "openrouter_api_keys_loaded": len(OPENROUTER_API_KEYS),
+        "database_entries": len(DATABASE),
+        "image_upload_enabled": True,
+        "pdf_upload_enabled": True,
+        "speech_to_text_enabled": True,
+        "speech_to_text_engine": "Faster-Whisper (local)",
+        "whisper_model": WHISPER_MODEL_NAME,
+        "time": datetime.now(timezone.utc).isoformat(),
+        "default_timezone": DEFAULT_TIMEZONE,
+        "real_time_clock_enabled": True
+    }
+
+# ==================================================
+# 12. WEBSITE HOME PAGE
+# ==================================================
+@app.get("/")
+async def home():
+    index_file = BASE_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(index_file)
+    return {"app": "Galaxy Nova AI", "status": "online", "message": "Backend is running."}
+
+# ==================================================
+# 13. LOCAL SERVER START
+# ==================================================
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("server:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
