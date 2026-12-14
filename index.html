@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#101820">
+<title>Galaxy Nova AI</title>
+
+<!-- Markdown, sanitization and code highlighting -->
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Arial,sans-serif;background:#101820;color:white;height:100vh;height:100dvh;display:flex;overflow:hidden}
+button,input{font:inherit}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #42d392;outline-offset:2px}
+.sidebar{width:260px;min-width:260px;background:#172832;border-right:1px solid #30434c;padding:20px;display:flex;flex-direction:column;gap:15px}
+.logo{font-size:24px;font-weight:bold;color:#42d392;margin-bottom:15px}
+.new-chat,.webkit-btn{width:100%;padding:13px;border:0;border-radius:10px;font-size:15px;font-weight:bold;text-align:left;text-decoration:none;display:block;cursor:pointer;transition:.2s}
+.new-chat{background:#247b65;color:white}.webkit-btn{background:#174f80;color:white}
+.new-chat:hover{background:#31977b}.webkit-btn:hover{background:#226da8}
+.sidebar-info{margin-top:auto;color:#8da5ad;font-size:12px;line-height:1.6}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+header{height:65px;min-height:65px;padding:20px;background:#172832;border-bottom:1px solid #30434c;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.header-title{font-size:19px;font-weight:bold}.model-status{font-size:12px;color:#42d392;white-space:nowrap}
+#chat{flex:1;overflow-y:auto;padding:25px;overscroll-behavior:contain}
+.welcome{text-align:center;margin:15vh auto 0;max-width:500px;color:#c1d2d8}
+.welcome h1{color:#42d392;font-size:32px;margin-bottom:12px}.welcome p{font-size:15px;line-height:1.6}
+.message{padding:14px 17px;border-radius:13px;margin-bottom:18px;max-width:90%;line-height:1.7;overflow-wrap:anywhere;position:relative}
+.user{background:#176b58;margin-left:auto;white-space:pre-wrap}.ai{background:#263944;margin-right:auto}.error{background:#572b35;color:#ffd5dc}
+.message-content{min-width:0}.message-actions{display:flex;justify-content:flex-end;margin-top:10px}
+.copy-btn,.code-copy{border:1px solid #55717c;background:#1b303a;color:#d9e8ed;border-radius:7px;padding:5px 9px;font-size:12px;cursor:pointer}
+.copy-btn:hover,.code-copy:hover{background:#247b65}
+.ai p{margin:0 0 10px}.ai p:last-child{margin-bottom:0}.ai h1,.ai h2,.ai h3,.ai h4{color:#73e0b3;margin:15px 0 8px;line-height:1.3}
+.ai ul,.ai ol{padding-left:24px;margin:8px 0 12px}.ai li{margin:4px 0}.ai blockquote{border-left:3px solid #42d392;padding:7px 12px;margin:10px 0;color:#c5d7dd;background:#20343e}
+.ai a{color:#70c9ff}.ai hr{border:0;border-top:1px solid #5b7079;margin:14px 0}
+.ai :not(pre)>code{background:#14242c;padding:2px 5px;border-radius:5px;color:#a9e8cf}
+.code-wrap{position:relative;margin:12px 0}.code-wrap pre{overflow-x:auto;padding:16px;border-radius:9px;background:#101820!important;border:1px solid #40545d}
+.code-wrap pre code{white-space:pre;overflow-wrap:normal}.code-copy{position:absolute;top:7px;right:7px;z-index:1}
+.table-wrap{width:100%;overflow-x:auto;margin:12px 0;border-radius:8px;border:1px solid #50646d}
+.ai table{border-collapse:collapse;min-width:460px;width:100%;font-size:14px;background:#1c303a}
+.ai th,.ai td{padding:9px 12px;text-align:left;border:1px solid #40545d;vertical-align:top}
+.ai th{background:#174f48;color:#dffff2}.ai tr:nth-child(even) td{background:#223944}
+.message-image{display:block;max-width:min(260px,100%);max-height:220px;object-fit:contain;border-radius:9px;margin:0 0 9px;border:1px solid #ffffff33}
+.message-file{display:inline-flex;align-items:center;gap:8px;background:#142b36;border:1px solid #5a7580;padding:9px 12px;border-radius:8px;margin-bottom:8px;font-size:13px}
+.input-area{padding:12px 18px;background:#172832;border-top:1px solid #30434c}
+.composer{display:flex;align-items:center;gap:9px}
+#prompt{flex:1;min-width:0;padding:15px;border-radius:10px;border:1px solid #40515a;background:#243640;color:white;outline:none;font-size:15px}
+#prompt:focus{border-color:#42d392}
+.send,.attach,.voice-btn{padding:0 18px;min-height:48px;border-radius:10px;border:0;font-weight:bold;cursor:pointer;flex-shrink:0}
+.send{background:#35b987;color:#071b14}.send:hover{background:#42d392}
+.send:disabled,.attach:disabled,.voice-btn:disabled{opacity:.5;cursor:not-allowed}
+.attach{background:#174f80;color:white;font-size:20px}.attach:hover{background:#226da8}
+.voice-btn{min-width:48px;padding:0 13px;background:#174f80;color:white;font-size:20px}
+.voice-btn:hover{background:#226da8}
+.voice-btn.recording{background:#b83245;animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.6}}
+#imageInput{display:none}
+.image-preview{display:none;align-items:center;gap:10px;margin:0 0 10px;padding:8px;background:#20343e;border:1px solid #40545a;border-radius:9px;width:max-content;max-width:100%}
+.image-preview img{width:58px;height:58px;object-fit:cover;border-radius:6px}
+.file-icon{display:none;font-size:30px;align-items:center;justify-content:center;width:58px;height:58px;background:#172832;border-radius:6px}
+.image-preview span{font-size:12px;color:#c6d8de;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.remove-image{background:#572b35;color:white;border:0;border-radius:7px;padding:7px 9px;cursor:pointer}
+.input-hint{color:#91a6ad;font-size:11px;margin-top:7px;line-height:1.5;min-height:16px}
+.input-hint.recording-text{color:#ff9eaa}
+.input-hint.processing-text{color:#73e0b3}
+.disclaimer{background:#172832;text-align:center;padding:9px 12px;color:#91a6ad;font-size:11px;border-top:1px solid #30434c}
+@media(max-width:650px){
+  .sidebar{width:76px;min-width:76px;padding:10px 7px;align-items:center}
+  .logo{font-size:12px;text-align:center;line-height:1.5;margin:8px 0}
+  .new-chat,.webkit-btn{font-size:10px;text-align:center;padding:12px 4px;line-height:1.5}
+  .sidebar-info{display:none}
+  header{padding:15px 10px}.header-title{font-size:15px}.model-status{font-size:10px}
+  #chat{padding:13px}.message{max-width:97%;padding:12px}.input-area{padding:9px}
+  .composer{gap:6px}
+  #prompt{padding:12px;font-size:14px}
+  .send{padding:0 12px}.attach{padding:0 13px}.voice-btn{min-width:42px;padding:0 10px}
+  .welcome h1{font-size:25px}.ai table{font-size:12px}.ai th,.ai td{padding:7px 9px}
+}
+@media(max-width:390px){
+  .sidebar{width:62px;min-width:62px}
+  .logo{font-size:10px}
+  .new-chat,.webkit-btn{font-size:9px}
+  .send{padding:0 9px;font-size:13px}
+  .attach{padding:0 10px}
+}
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="logo">✦ Galaxy Nova AI</div>
+  <button class="new-chat" type="button" onclick="newChat()">＋ New Chat</button>
+  <a class="webkit-btn" href="https://galaxyforte-4.onrender.com" target="_blank" rel="noopener noreferrer">🌌 Galaxy Webkit</a>
+  <div class="sidebar-info">Galaxy Projects<br><br>Your AI assistant.</div>
+</aside>
+
+<main class="main">
+  <header>
+    <div class="header-title">Galaxy Nova AI</div>
+    <div class="model-status">● Groq AI + Vision</div>
+  </header>
+
+  <div id="chat" aria-live="polite">
+    <div class="welcome" id="welcome">
+      <h1>Welcome to Galaxy Nova AI</h1>
+      <p>Your personal AI assistant. Ask questions, explore ideas, write code, attach an image or PDF, or use your voice to ask a question!</p>
+    </div>
+  </div>
+
+  <div class="input-area">
+    <div class="image-preview" id="imagePreview">
+      <img id="previewImage" alt="Selected image preview">
+      <span class="file-icon" id="fileIcon" aria-hidden="true">📎</span>
+      <span id="imageName"></span>
+      <button class="remove-image" type="button" onclick="removeImage()">Remove</button>
+    </div>
+
+    <div class="composer">
+      <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,application/pdf,.pdf">
+      <button class="attach" type="button" id="attachBtn" title="Attach an image or PDF" aria-label="Attach an image or PDF">＋</button>
+      <button class="voice-btn" type="button" id="voiceBtn" title="Start voice input" aria-label="Start voice input">🎤</button>
+      <input id="prompt" type="text" placeholder="Message Galaxy Nova AI..." autocomplete="off" aria-label="Message Galaxy Nova AI">
+      <button class="send" type="button" id="sendBtn">Send</button>
+    </div>
+
+    <div class="input-hint" id="inputHint">Attach PNG, JPG, WEBP (5 MB) or PDF (10 MB). Click the microphone to speak your question.</div>
+  </div>
+  <div class="disclaimer">Galaxy Nova AI can make mistakes. Check important information.</div>
+</main>
+
+<script>
+"use strict";
+
+const chat = document.getElementById("chat");
+const promptInput = document.getElementById("prompt");
+const sendBtn = document.getElementById("sendBtn");
+const imageInput = document.getElementById("imageInput");
+const imagePreview = document.getElementById("imagePreview");
+const previewImage = document.getElementById("previewImage");
+const imageName = document.getElementById("imageName");
+const attachBtn = document.getElementById("attachBtn");
+const voiceBtn = document.getElementById("voiceBtn");
+const inputHint = document.getElementById("inputHint");
+
+let messages = [];
+let busy = false;
+let selectedImage = null;
+
+let mediaRecorder = null;
+let audioStream = null;
+let audioChunks = [];
+let isRecording = false;
+let isTranscribing = false;
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+
+if (window.marked) {
+  marked.setOptions({ gfm: true, breaks: true });
+}
+
+attachBtn.addEventListener("click", () => {
+  if (!busy) imageInput.click();
+});
+imageInput.addEventListener("change", handleImageSelect);
+sendBtn.addEventListener("click", sendMessage);
+voiceBtn.addEventListener("click", handleVoiceButton);
+
+function setHint(message, state = "") {
+  inputHint.textContent = message;
+  inputHint.classList.remove("recording-text", "processing-text");
+  if (state === "recording") inputHint.classList.add("recording-text");
+  if (state === "processing") inputHint.classList.add("processing-text");
+}
+
+function handleImageSelect() {
+  const file = imageInput.files && imageInput.files[0];
+  if (!file) return;
+
+  const isImage = ["image/png", "image/jpeg", "image/webp"].includes(file.type);
+  const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+
+  if (!isImage && !isPdf) {
+    alert("Please select a PNG, JPG, WEBP image or a PDF file.");
+    imageInput.value = "";
+    return;
+  }
+  if (isImage && file.size > MAX_IMAGE_BYTES) {
+    alert("Image is too large. Please choose an image smaller than 5 MB.");
+    imageInput.value = "";
+    return;
+  }
+  if (isPdf && file.size > MAX_PDF_BYTES) {
+    alert("PDF is too large. Please choose a PDF smaller than 10 MB.");
+    imageInput.value = "";
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    selectedImage = {
+      data_uri: reader.result,
+      mime_type: isPdf ? "application/pdf" : file.type,
+      type: isPdf ? "pdf" : "image",
+      name: file.name
+    };
+
+    imageName.textContent = file.name;
+    if (isImage) {
+      previewImage.src = reader.result;
+      previewImage.style.display = "block";
+      document.getElementById("fileIcon").style.display = "none";
+    } else {
+      previewImage.removeAttribute("src");
+      previewImage.style.display = "none";
+      document.getElementById("fileIcon").style.display = "flex";
+    }
+    imagePreview.style.display = "flex";
+  };
+  reader.onerror = () => alert("Could not read this file. Please try another.");
+  reader.readAsDataURL(file);
+}
+
+function removeImage() {
+  selectedImage = null;
+  imageInput.value = "";
+  previewImage.removeAttribute("src");
+  previewImage.style.display = "block";
+  document.getElementById("fileIcon").style.display = "none";
+  imagePreview.style.display = "none";
+}
+
+function addUserMessage(text, attachment) {
+  document.getElementById("welcome")?.remove();
+
+  const div = document.createElement("div");
+  div.className = "message user";
+
+  if (attachment) {
+    if (attachment.type === "image") {
+      const img = document.createElement("img");
+      img.className = "message-image";
+      img.src = attachment.data_uri;
+      img.alt = "Uploaded image";
+      div.appendChild(img);
+    } else {
+      const fileTag = document.createElement("div");
+      fileTag.className = "message-file";
+      fileTag.textContent = "📄 " + attachment.name;
+      div.appendChild(fileTag);
+    }
+  }
+
+  const content = document.createElement("div");
+  content.textContent = text || (
+    attachment?.type === "pdf"
+      ? "Please read this PDF."
+      : "Please describe this image."
+  );
+  div.appendChild(content);
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }[c]));
+}
+
+function renderMarkdown(raw) {
+  const source = window.marked
+    ? marked.parse(raw)
+    : escapeHtml(raw).replace(/\n/g, "<br>");
+  return window.DOMPurify ? DOMPurify.sanitize(source) : source;
+}
+
+function enhanceAssistantMessage(container, rawText) {
+  container.innerHTML = renderMarkdown(rawText);
+
+  // Make wide Markdown tables scroll horizontally on narrow screens.
+  container.querySelectorAll("table").forEach(table => {
+    if (table.parentElement?.classList.contains("table-wrap")) return;
+    const wrapper = document.createElement("div");
+    wrapper.className = "table-wrap";
+    table.parentNode.insertBefore(wrapper, table);
+    wrapper.appendChild(table);
+  });
+
+  // Add a copy button to each code block.
+  container.querySelectorAll("pre").forEach(pre => {
+    if (pre.parentElement?.classList.contains("code-wrap")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "code-wrap";
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+
+    const codeButton = document.createElement("button");
+    codeButton.className = "code-copy";
+    codeButton.type = "button";
+    codeButton.textContent = "Copy code";
+    codeButton.addEventListener("click", () => {
+      const code = pre.querySelector("code")?.innerText || pre.innerText;
+      copyText(code, codeButton);
+    });
+    wrap.appendChild(codeButton);
+  });
+
+  if (window.hljs) {
+    container.querySelectorAll("pre code").forEach(block => {
+      try { hljs.highlightElement(block); } catch (error) {}
+    });
+  }
+}
+
+function addAssistantMessage(text) {
+  document.getElementById("welcome")?.remove();
+
+  const div = document.createElement("div");
+  div.className = "message ai";
+
+  const content = document.createElement("div");
+  content.className = "message-content";
+  enhanceAssistantMessage(content, text);
+  div.appendChild(content);
+
+  const actions = document.createElement("div");
+  actions.className = "message-actions";
+
+  const copy = document.createElement("button");
+  copy.className = "copy-btn";
+  copy.type = "button";
+  copy.textContent = "Copy response";
+  copy.addEventListener("click", () => copyText(text, copy));
+  actions.appendChild(copy);
+  div.appendChild(actions);
+
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+  return div;
+}
+
+async function copyText(text, button) {
+  const original = button.textContent;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const copied = document.execCommand("copy");
+      area.remove();
+      if (!copied) throw new Error("Copy command failed");
+    }
+    button.textContent = "Copied!";
+  } catch (error) {
+    button.textContent = "Copy failed";
+  }
+  setTimeout(() => { button.textContent = original; }, 1400);
+}
+
+/* ---------------- VOICE INPUT ---------------- */
+
+function getSupportedRecordingType() {
+  if (!window.MediaRecorder) return "";
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+    "audio/ogg"
+  ];
+  return candidates.find(type => MediaRecorder.isTypeSupported(type)) || "";
+}
+
+async function handleVoiceButton() {
+  if (isRecording) {
+    stopVoiceRecording();
+    return;
+  }
+  if (isTranscribing || busy) return;
+  await startVoiceRecording();
+}
+
+async function startVoiceRecording() {
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    alert("Voice recording is not supported by this browser. Try an updated Chrome, Edge or Safari browser.");
+    return;
+  }
+
+  try {
+    audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+    const mimeType = getSupportedRecordingType();
+    mediaRecorder = mimeType
+      ? new MediaRecorder(audioStream, { mimeType })
+      : new MediaRecorder(audioStream);
+
+    audioChunks = [];
+
+    mediaRecorder.addEventListener("dataavailable", event => {
+      if (event.data && event.data.size > 0) audioChunks.push(event.data);
+    });
+
+    mediaRecorder.addEventListener("stop", processVoiceRecording, { once: true });
+
+    mediaRecorder.start();
+    isRecording = true;
+
+    voiceBtn.textContent = "⏹";
+    voiceBtn.title = "Stop recording";
+    voiceBtn.setAttribute("aria-label", "Stop voice recording");
+    voiceBtn.classList.add("recording");
+    setHint("Listening... Speak now, then click the stop button.", "recording");
+  } catch (error) {
+    stopAudioTracks();
+    resetVoiceButton();
+    if (error.name === "NotAllowedError" || error.name === "PermissionDeniedError") {
+      alert("Microphone permission was denied. Allow microphone access in your browser settings and try again.");
+    } else {
+      alert("Could not access the microphone: " + error.message);
+    }
+  }
+}
+
+function stopVoiceRecording() {
+  if (mediaRecorder && isRecording && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+  }
+}
+
+function stopAudioTracks() {
+  if (audioStream) {
+    audioStream.getTracks().forEach(track => track.stop());
+    audioStream = null;
+  }
+}
+
+function resetVoiceButton() {
+  isRecording = false;
+  isTranscribing = false;
+  voiceBtn.disabled = busy;
+  voiceBtn.textContent = "🎤";
+  voiceBtn.title = "Start voice input";
+  voiceBtn.setAttribute("aria-label", "Start voice input");
+  voiceBtn.classList.remove("recording");
+}
+
+function getAudioExtension(mimeType) {
+  const type = (mimeType || "").toLowerCase();
+  if (type.includes("mp4")) return "m4a";
+  if (type.includes("ogg")) return "ogg";
+  if (type.includes("wav")) return "wav";
+  return "webm";
+}
+
+async function processVoiceRecording() {
+  const recordedType = mediaRecorder?.mimeType || audioChunks[0]?.type || "audio/webm";
+  const audioBlob = new Blob(audioChunks, { type: recordedType });
+
+  stopAudioTracks();
+  isRecording = false;
+
+  if (!audioBlob.size) {
+    resetVoiceButton();
+    setHint("No audio was recorded. Click the microphone to try again.");
+    return;
+  }
+
+  if (audioBlob.size > MAX_AUDIO_BYTES) {
+    resetVoiceButton();
+    setHint("Recording is too large. Please record a shorter voice message.");
+    alert("Audio is too large. Maximum recording size is 20 MB.");
+    return;
+  }
+
+  isTranscribing = true;
+  voiceBtn.disabled = true;
+  voiceBtn.textContent = "⏳";
+  voiceBtn.title = "Transcribing voice...";
+  voiceBtn.classList.remove("recording");
+  setHint("Converting your voice to text...", "processing");
+
+  try {
+    const extension = getAudioExtension(recordedType);
+    const formData = new FormData();
+    formData.append("audio", audioBlob, `voice.${extension}`);
+
+    // Do not set Content-Type manually; the browser adds the multipart boundary.
+    const response = await fetch("/api/transcribe", {
+      method: "POST",
+      body: formData
+    });
+
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      throw new Error("The transcription server returned an invalid response.");
+    }
+
+    if (!response.ok) {
+      throw new Error(data.error || data.detail || "Voice transcription failed.");
+    }
+
+    const recognizedText = String(data.text || "").trim();
+    if (!recognizedText) {
+      throw new Error("No speech was recognized. Please try speaking more clearly.");
+    }
+
+    // Put the transcript in the normal chat box; the user can review and send it.
+    promptInput.value = recognizedText;
+    promptInput.focus();
+    setHint("Voice converted to text. Review your question and click Send.");
+  } catch (error) {
+    setHint("Voice input failed. You can try again or type your message.");
+    alert("Voice input error: " + error.message);
+  } finally {
+    isTranscribing = false;
+    resetVoiceButton();
+  }
+}
+
+/* ---------------- CHAT ---------------- */
+
+async function sendMessage() {
+  const text = promptInput.value.trim();
+
+  if ((!text && !selectedImage) || busy || isRecording || isTranscribing) return;
+
+  const attachment = selectedImage ? { ...selectedImage } : null;
+
+  promptInput.value = "";
+  busy = true;
+  sendBtn.disabled = true;
+  attachBtn.disabled = true;
+  voiceBtn.disabled = true;
+  promptInput.disabled = true;
+
+  addUserMessage(text, attachment);
+
+  const userContent = text || (
+    attachment?.type === "pdf"
+      ? "Please read and summarize the attached PDF."
+      : "Please describe the attached image."
+  );
+  messages.push({ role: "user", content: userContent });
+
+  const loading = addAssistantMessage("Galaxy Nova AI is thinking...");
+  loading.querySelector(".message-content").textContent = "Galaxy Nova AI is thinking...";
+
+  try {
+    const payload = { messages: messages };
+
+    if (attachment?.type === "image") {
+      payload.image = {
+        data_uri: attachment.data_uri,
+        mime_type: attachment.mime_type
+      };
+    } else if (attachment?.type === "pdf") {
+      payload.pdf = {
+        data_uri: attachment.data_uri,
+        name: attachment.name
+      };
+    }
+
+    removeImage();
+
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      throw new Error("The server returned an invalid response. Check Render logs.");
+    }
+
+    if (!response.ok) {
+      throw new Error(data.detail || data.reply || data.error || "Something went wrong.");
+    }
+    if (!data.reply) throw new Error("Empty response from AI.");
+
+    const reply = String(data.reply);
+    const messageContent = loading.querySelector(".message-content");
+    enhanceAssistantMessage(messageContent, reply);
+
+    const actions = loading.querySelector(".message-actions");
+    actions.innerHTML = "";
+
+    const copyButton = document.createElement("button");
+    copyButton.className = "copy-btn";
+    copyButton.type = "button";
+    copyButton.textContent = "Copy response";
+    copyButton.addEventListener("click", () => copyText(reply, copyButton));
+    actions.appendChild(copyButton);
+
+    messages.push({ role: "assistant", content: reply });
+  } catch (error) {
+    loading.querySelector(".message-content").textContent = "Error: " + error.message;
+    loading.classList.add("error");
+    // Remove the failed user turn so it is not sent again as conversation history.
+    messages.pop();
+  } finally {
+    busy = false;
+    sendBtn.disabled = false;
+    attachBtn.disabled = false;
+    voiceBtn.disabled = false;
+    promptInput.disabled = false;
+    promptInput.focus();
+    chat.scrollTop = chat.scrollHeight;
+  }
+}
+
+function newChat() {
+  if (busy || isTranscribing) return;
+
+  if (isRecording) {
+    stopVoiceRecording();
+  }
+
+  messages = [];
+  removeImage();
+  chat.innerHTML = `
+    <div class="welcome" id="welcome">
+      <h1>Welcome to Galaxy Nova AI</h1>
+      <p>Your personal AI assistant. Ask questions, explore ideas, write code, attach an image or PDF, or use your voice to ask a question!</p>
+    </div>`;
+
+  promptInput.value = "";
+  setHint("Attach PNG, JPG, WEBP (5 MB) or PDF (10 MB). Click the microphone to speak your question.");
+  promptInput.focus();
+}
+
+promptInput.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    sendMessage();
+  }
+});
+
+window.addEventListener("beforeunload", stopAudioTracks);
+</script>
+</body>
+</html>
