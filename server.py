@@ -41,10 +41,13 @@ OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Galaxy Nova AI")
 DATABASE_FILE = BASE_DIR / "training_data.json"
 MAX_RETRIES_PER_KEY = 2
 REQUEST_TIMEOUT = 90
-MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(3 * 1024 * 1024)))
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(2 * 1024 * 1024)))
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 30
-MAX_PDF_TEXT_CHARS = int(os.getenv("MAX_PDF_TEXT_CHARS", "20000"))
+MAX_PDF_TEXT_CHARS = int(os.getenv("MAX_PDF_TEXT_CHARS", "8000"))
+MAX_CHAT_HISTORY_CHARS = int(os.getenv("MAX_CHAT_HISTORY_CHARS", "14000"))
+MAX_CHAT_MESSAGES = int(os.getenv("MAX_CHAT_MESSAGES", "12"))
+MAX_RESPONSE_TOKENS = int(os.getenv("MAX_RESPONSE_TOKENS", "2048"))
 MAX_AUDIO_BYTES = 20 * 1024 * 1024  # 20 MB, matching the frontend limit
 WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
@@ -483,9 +486,9 @@ def prepare_contents(messages, fallback_message=""):
     if not normalized:
         return []
 
-    # Retain at most the latest 20 messages and approximately 60k characters.
-    normalized = normalized[-20:]
-    max_chars = int(os.getenv("MAX_CHAT_HISTORY_CHARS", "24000"))
+    # Keep recent context only; the browser can retain the complete visible history.
+    normalized = normalized[-MAX_CHAT_MESSAGES:]
+    max_chars = MAX_CHAT_HISTORY_CHARS
     selected = []
     used = 0
     for item in reversed(normalized):
@@ -524,9 +527,31 @@ def validate_image(image: ImageInput):
         raise ValueError("The uploaded image could not be decoded.")
     if not raw:
         raise ValueError("The uploaded image is empty.")
+    # Downscale and recompress before sending to the vision model. This reduces
+    # request size while keeping enough detail for ordinary image questions.
+    try:
+        from PIL import Image
+        from io import BytesIO
+        with Image.open(BytesIO(raw)) as source:
+            source.thumbnail((1600, 1600))
+            if source.mode not in ("RGB", "L"):
+                source = source.convert("RGB")
+            elif source.mode == "L":
+                source = source.convert("RGB")
+            buffer = BytesIO()
+            source.save(buffer, format="JPEG", quality=82, optimize=True)
+            compressed = buffer.getvalue()
+        if compressed and len(compressed) < len(raw):
+            raw = compressed
+            mime = "image/jpeg"
+    except ImportError:
+        logger.warning("Pillow is not installed; image auto-compression is unavailable")
+    except Exception:
+        logger.warning("Image auto-compression failed; using original image", exc_info=True)
+
     if len(raw) > MAX_IMAGE_BYTES:
-        raise ValueError("Image is too large. Maximum upload size is 5 MB.")
-    return image.data_uri
+        raise ValueError("Image is too large even after compression. Please use an image under 2 MB.")
+    return "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
 
 def extract_pdf_text(pdf: PDFInput):
     """Validate an uploaded PDF and extract selectable text from it."""
@@ -586,6 +611,35 @@ def extract_pdf_text(pdf: PDFInput):
         raise ValueError("Could not read this PDF. Try exporting it again or uploading another PDF.")
 
 
+def compact_messages(messages, max_chars=7000, max_messages=6):
+    """Create a smaller retry payload without changing the browser's chat history."""
+    recent = [dict(item) for item in messages[-max_messages:]]
+    budget = max_chars
+    compacted = []
+    for item in reversed(recent):
+        content = item.get("content", "")
+        if isinstance(content, list):
+            # Preserve image content blocks; only shorten their accompanying text.
+            text_block = next((part for part in content if isinstance(part, dict) and part.get("type") == "text"), None)
+            if text_block:
+                text_block["text"] = str(text_block.get("text", ""))[-min(2500, budget):]
+            compacted.append(item)
+            budget -= 2500
+            continue
+        content = str(content)
+        if budget <= 0:
+            break
+        if len(content) > budget:
+            content = content[-budget:]
+        item["content"] = content
+        compacted.append(item)
+        budget -= len(content)
+    compacted.reverse()
+    while compacted and compacted[0].get("role") != "user":
+        compacted.pop(0)
+    return compacted
+
+
 # ==================================================
 # 9. GROQ API WITH KEY ROTATION AND RETRIES
 # ==================================================
@@ -613,10 +667,11 @@ async def ask_groq(messages, image_data_uri=None):
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_INSTRUCTION}] + outgoing,
         "temperature": 0.7,
-        "max_completion_tokens": 4096,
+        "max_completion_tokens": MAX_RESPONSE_TOKENS,
         "stream": False
     }
     errors = []
+    compacted_after_413 = False
     retryable_statuses = {408, 409, 429, 500, 502, 503, 504}
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
@@ -649,6 +704,21 @@ async def ask_groq(messages, image_data_uri=None):
                     error_excerpt = response.text[:400].replace("\n", " ")
                     errors.append(f"Key {index}: HTTP {status}: {error_excerpt}")
                     logger.warning("Groq key %s returned HTTP %s: %s", index, status, error_excerpt)
+                    if status == 413 and not compacted_after_413:
+                        compacted_after_413 = True
+                        smaller = compact_messages(messages)
+                        outgoing = [dict(item) for item in smaller]
+                        if image_data_uri:
+                            for item in reversed(outgoing):
+                                if item["role"] == "user":
+                                    item["content"] = [
+                                        {"type": "text", "text": item["content"]},
+                                        {"type": "image_url", "image_url": {"url": image_data_uri}}
+                                    ]
+                                    break
+                        payload["messages"] = [{"role": "system", "content": SYSTEM_INSTRUCTION}] + outgoing
+                        logger.warning("Retrying Groq once with compacted conversation context")
+                        continue
                     if status not in retryable_statuses:
                         break
                     retry_after = response.headers.get("retry-after")
@@ -680,7 +750,8 @@ async def ask_groq(messages, image_data_uri=None):
     # though Groq keys were present but had failed for another reason.
     if OPENROUTER_API_KEYS:
         logger.warning("Groq requests failed; trying configured OpenRouter fallback")
-        return await ask_openrouter(messages, image_data_uri)
+        fallback_messages = compact_messages(messages) if any("HTTP 413" in error for error in errors) else messages
+        return await ask_openrouter(fallback_messages, image_data_uri)
 
     if any("HTTP 429" in error for error in errors):
         return "Groq's usage limit or rate limit was reached. Please wait a little and try again."
@@ -689,7 +760,7 @@ async def ask_groq(messages, image_data_uri=None):
     if any("HTTP 400" in error for error in errors):
         return "Groq could not process this request. The conversation may contain unsupported or oversized content. Try a shorter message or start a new chat."
     if any("HTTP 413" in error for error in errors):
-        return "Groq rejected this request because its combined size is too large. The server now limits chat history and PDF text automatically. If this still happens, start a new chat or upload a smaller/compressed file."
+        return "This request is still too large after automatic context reduction. Please try a shorter prompt or a smaller PDF/image. Your saved chat history has not been deleted."
     if any("HTTP 404" in error for error in errors):
         return f"The configured Groq model '{model}' was not found or is unavailable. Check GROQ_MODEL / GROQ_VISION_MODEL in Render."
     if any("timed out" in error.lower() for error in errors):
@@ -723,7 +794,7 @@ async def ask_openrouter(messages, image_data_uri=None):
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_INSTRUCTION}] + outgoing,
         "temperature": 0.7,
-        "max_tokens": 4096,
+        "max_tokens": MAX_RESPONSE_TOKENS,
         "stream": False
     }
 
@@ -929,7 +1000,12 @@ async def chat(request: ChatRequest):
                     f" | {page_count} pages]\n" + pdf_text +
                     "\n[END OF PDF DOCUMENT]"
                 )
-                latest_question = latest_user["content"]
+                # Re-apply the total request budget after adding PDF text. This
+                # affects only the API payload, never the browser's saved chat.
+                messages = prepare_contents(messages)
+                latest_question = next(
+                    (item["content"] for item in reversed(messages) if item["role"] == "user"), ""
+                )
             except ValueError as error:
                 return JSONResponse(status_code=400, content={"reply": str(error), "detail": str(error)})
 
@@ -972,6 +1048,11 @@ async def health():
         "training_data_file_found": DATABASE_FILE.exists(),
         "image_upload_enabled": True,
         "pdf_upload_enabled": True,
+        "max_chat_messages_sent_to_ai": MAX_CHAT_MESSAGES,
+        "max_chat_history_chars_sent_to_ai": MAX_CHAT_HISTORY_CHARS,
+        "max_pdf_text_chars_sent_to_ai": MAX_PDF_TEXT_CHARS,
+        "max_image_bytes": MAX_IMAGE_BYTES,
+        "max_response_tokens": MAX_RESPONSE_TOKENS,
         "speech_to_text_enabled": True,
         "speech_to_text_engine": "Faster-Whisper (local)",
         "whisper_model": WHISPER_MODEL_NAME,
