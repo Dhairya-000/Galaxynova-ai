@@ -7,3 +7,4 @@ pydantic>=2.8.0
 pypdf>=5.0.0
 faster-whisper
 python-multipart
+Pillow>=10.0.0
