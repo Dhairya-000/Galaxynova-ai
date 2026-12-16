@@ -41,10 +41,10 @@ OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "Galaxy Nova AI")
 DATABASE_FILE = BASE_DIR / "training_data.json"
 MAX_RETRIES_PER_KEY = 2
 REQUEST_TIMEOUT = 90
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(3 * 1024 * 1024)))
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 30
-MAX_PDF_TEXT_CHARS = 80000
+MAX_PDF_TEXT_CHARS = int(os.getenv("MAX_PDF_TEXT_CHARS", "20000"))
 MAX_AUDIO_BYTES = 20 * 1024 * 1024  # 20 MB, matching the frontend limit
 WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
@@ -485,7 +485,7 @@ def prepare_contents(messages, fallback_message=""):
 
     # Retain at most the latest 20 messages and approximately 60k characters.
     normalized = normalized[-20:]
-    max_chars = int(os.getenv("MAX_CHAT_HISTORY_CHARS", "60000"))
+    max_chars = int(os.getenv("MAX_CHAT_HISTORY_CHARS", "24000"))
     selected = []
     used = 0
     for item in reversed(normalized):
@@ -689,7 +689,7 @@ async def ask_groq(messages, image_data_uri=None):
     if any("HTTP 400" in error for error in errors):
         return "Groq could not process this request. The conversation may contain unsupported or oversized content. Try a shorter message or start a new chat."
     if any("HTTP 413" in error for error in errors):
-        return "This conversation or attachment is too large. Please shorten it and try again."
+        return "Groq rejected this request because its combined size is too large. The server now limits chat history and PDF text automatically. If this still happens, start a new chat or upload a smaller/compressed file."
     if any("HTTP 404" in error for error in errors):
         return f"The configured Groq model '{model}' was not found or is unavailable. Check GROQ_MODEL / GROQ_VISION_MODEL in Render."
     if any("timed out" in error.lower() for error in errors):
