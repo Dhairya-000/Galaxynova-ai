@@ -442,37 +442,71 @@ You are Galaxy Nova AI.
 # 8. PREPARE CHAT HISTORY
 # ==================================================
 def prepare_contents(messages, fallback_message=""):
-    contents = []
+    """Normalize chat history and cap its size before sending it to an API.
+
+    Keep the newest conversation turns, but never silently discard the latest
+    user message. This helps prevent old, oversized chats from failing requests.
+    """
     if not messages and fallback_message:
         messages = [{"role": "user", "content": fallback_message}]
-    for item in messages[-20:]:
+
+    normalized = []
+    for item in messages if isinstance(messages, list) else []:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role", "user")).lower()
         if role in ("assistant", "model"):
-            groq_role = "assistant"
+            role = "assistant"
         elif role == "user":
-            groq_role = "user"
+            role = "user"
         else:
             continue
+
         content = item.get("content") or item.get("text") or item.get("parts") or ""
-        # Conversation history is text-only. The current image is added separately.
         if isinstance(content, list):
-            text_parts = []
+            parts = []
             for part in content:
                 if isinstance(part, dict):
-                    text_parts.append(str(part.get("text", "")))
-                else:
-                    text_parts.append(str(part))
-            content = "\n".join(text_parts)
-        if not isinstance(content, str):
+                    if part.get("text"):
+                        parts.append(str(part["text"]))
+                elif part is not None:
+                    parts.append(str(part))
+            content = "\n".join(parts)
+        elif not isinstance(content, str):
             content = str(content)
         content = content.strip()
         if content:
-            contents.append({"role": groq_role, "content": content})
-    while contents and contents[0]["role"] != "user":
-        contents.pop(0)
-    return contents
+            normalized.append({"role": role, "content": content})
+
+    while normalized and normalized[0]["role"] != "user":
+        normalized.pop(0)
+    if not normalized:
+        return []
+
+    # Retain at most the latest 20 messages and approximately 60k characters.
+    normalized = normalized[-20:]
+    max_chars = int(os.getenv("MAX_CHAT_HISTORY_CHARS", "60000"))
+    selected = []
+    used = 0
+    for item in reversed(normalized):
+        content = item["content"]
+        remaining = max_chars - used
+        if remaining <= 0:
+            break
+        if len(content) > remaining:
+            # Preserve the end of the newest message, where the actual question
+            # is most likely to appear. Older messages are dropped first.
+            if not selected:
+                content = content[-remaining:]
+            else:
+                break
+        selected.append({"role": item["role"], "content": content})
+        used += len(content)
+
+    selected.reverse()
+    while selected and selected[0]["role"] != "user":
+        selected.pop(0)
+    return selected
 
 def validate_image(image: ImageInput):
     mime = image.mime_type.lower().strip()
@@ -556,14 +590,17 @@ def extract_pdf_text(pdf: PDFInput):
 # 9. GROQ API WITH KEY ROTATION AND RETRIES
 # ==================================================
 async def ask_groq(messages, image_data_uri=None):
+    """Call Groq with key rotation, retries, and an accurately reported fallback."""
     if not API_KEYS:
-        logger.warning("No Groq keys configured; trying OpenRouter fallback")
-        return await ask_openrouter(messages, image_data_uri)
+        logger.error("No Groq API keys configured")
+        if OPENROUTER_API_KEYS:
+            logger.info("Using OpenRouter because no Groq key is configured")
+            return await ask_openrouter(messages, image_data_uri)
+        return "Galaxy Nova AI is not configured yet. Add GROQ_API_KEY_1 in your server environment."
 
     model = VISION_MODEL if image_data_uri else MODEL
     outgoing = [dict(item) for item in messages]
     if image_data_uri:
-        # Attach the image to the latest user message using Groq's OpenAI-compatible format.
         for item in reversed(outgoing):
             if item["role"] == "user":
                 item["content"] = [
@@ -585,9 +622,9 @@ async def ask_groq(messages, image_data_uri=None):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         for index, api_key in enumerate(API_KEYS, start=1):
             for attempt in range(MAX_RETRIES_PER_KEY):
+                delay = 0
                 try:
-                    logger.info("Trying Groq key %s, attempt %s, model %s",
-                                index, attempt + 1, model)
+                    logger.info("Trying Groq key %s, attempt %s, model %s", index, attempt + 1, model)
                     response = await client.post(
                         GROQ_URL,
                         headers={
@@ -604,38 +641,60 @@ async def ask_groq(messages, image_data_uri=None):
                             if isinstance(reply, str) and reply.strip():
                                 logger.info("Groq succeeded using key %s", index)
                                 return reply.strip()
-                        errors.append(f"Key {index}: Empty response")
+                        errors.append(f"Key {index}: HTTP 200 but empty response")
                         break
 
                     status = response.status_code
-                    error_text = response.text[:500]
-                    errors.append(f"Key {index}: HTTP {status}: {error_text}")
-                    logger.warning("Groq key %s returned HTTP %s", index, status)
+                    # Keep a short provider error excerpt in Render logs for diagnosis.
+                    error_excerpt = response.text[:400].replace("\n", " ")
+                    errors.append(f"Key {index}: HTTP {status}: {error_excerpt}")
+                    logger.warning("Groq key %s returned HTTP %s: %s", index, status, error_excerpt)
                     if status not in retryable_statuses:
                         break
                     retry_after = response.headers.get("retry-after")
                     try:
                         delay = min(max(float(retry_after), 1), 30) if retry_after else 2 ** (attempt + 1)
-                    except ValueError:
+                    except (TypeError, ValueError):
                         delay = 2 ** (attempt + 1)
                 except httpx.TimeoutException:
                     errors.append(f"Key {index}: Request timed out")
+                    logger.warning("Groq key %s timed out", index)
                     delay = 2 ** (attempt + 1)
-                except httpx.TransportError:
-                    errors.append(f"Key {index}: Network error")
+                except httpx.TransportError as error:
+                    errors.append(f"Key {index}: Network error: {str(error)[:200]}")
+                    logger.warning("Groq key %s network error: %s", index, error)
                     delay = 2 ** (attempt + 1)
                 except Exception as error:
-                    logger.exception("Unexpected Groq error")
-                    errors.append(f"Key {index}: {str(error)}")
+                    logger.exception("Unexpected Groq error for key %s", index)
+                    errors.append(f"Key {index}: {type(error).__name__}: {str(error)[:200]}")
                     break
 
-                if attempt < MAX_RETRIES_PER_KEY - 1:
-                    await asyncio.sleep(delay + random.uniform(0, 1))
-            logger.info("Moving to next Groq API key")
+                if delay and attempt < MAX_RETRIES_PER_KEY - 1:
+                    await asyncio.sleep(delay + random.uniform(0, 0.5))
+            logger.info("Finished attempts for Groq key %s", index)
 
-    logger.error("All Groq keys failed: %s", errors)
-    logger.warning("Groq failed; trying OpenRouter fallback")
-    return await ask_openrouter(messages, image_data_uri)
+    logger.error("All Groq keys failed (%s configured): %s", len(API_KEYS), errors)
+
+    # Only call OpenRouter when it is configured. The old code always called
+    # ask_openrouter(), which returned a misleading missing-key message even
+    # though Groq keys were present but had failed for another reason.
+    if OPENROUTER_API_KEYS:
+        logger.warning("Groq requests failed; trying configured OpenRouter fallback")
+        return await ask_openrouter(messages, image_data_uri)
+
+    if any("HTTP 429" in error for error in errors):
+        return "Groq's usage limit or rate limit was reached. Please wait a little and try again."
+    if any("HTTP 401" in error or "HTTP 403" in error for error in errors):
+        return "Groq rejected the API key or its permissions. Check the GROQ_API_KEY settings in Render."
+    if any("HTTP 400" in error for error in errors):
+        return "Groq could not process this request. The conversation may contain unsupported or oversized content. Try a shorter message or start a new chat."
+    if any("HTTP 413" in error for error in errors):
+        return "This conversation or attachment is too large. Please shorten it and try again."
+    if any("HTTP 404" in error for error in errors):
+        return f"The configured Groq model '{model}' was not found or is unavailable. Check GROQ_MODEL / GROQ_VISION_MODEL in Render."
+    if any("timed out" in error.lower() for error in errors):
+        return "Groq took too long to respond. Please try again in a moment."
+    return "Galaxy Nova AI could not connect to Groq right now. Please try again shortly. Check the Render logs for the exact Groq error."
 
 
 # ==================================================
@@ -901,7 +960,7 @@ async def health():
     return {
         "status": "online",
         "app": "Galaxy Nova AI",
-        "provider": "Groq with OpenRouter fallback",
+        "provider": "Groq" + (" with OpenRouter fallback" if OPENROUTER_API_KEYS else " (OpenRouter not configured)"),
         "model": MODEL,
         "vision_model": VISION_MODEL,
         "api_keys_loaded": len(API_KEYS),
